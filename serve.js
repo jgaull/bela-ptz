@@ -4,6 +4,7 @@ const { execSync, spawn } = require("child_process");
 const fs = require("fs");
 const net = require("net");
 const path = require("path");
+const ptzLog = require("./ptz-log");
 
 // --- CONFIGURATION ---
 const PAN_FORWARD = 648000;
@@ -11,6 +12,20 @@ const PAN_BACKWARD = 0;
 const TILT_CENTER = 0;
 const V4L2_TIMEOUT_MS = 3000;
 const CLICK_DEBOUNCE_MS = 150;
+
+// After a recenter, the Pocket 3 accepts but ignores exactly the next two move
+// commands, however long you wait (measured 2026-12-06: 12 of 12 single
+// commands 0.3-8s later were ignored twice; three rapid ones always worked).
+// So a flip that follows a recenter is sent three times up front.
+const SENDS_AFTER_RECENTER = 3;
+const SEND_GAP_MS = 50;
+
+// Safety net for anything else: check each click, and resend until it moves.
+const RESEND_INTERVAL_MS = 200;
+const MAX_RESENDS = 15;
+const AT_TARGET = 5 * 3600; // arc-seconds
+const STILL = 2 * 3600; // moved less than this between checks = not moving
+
 const MOUSE_SCAN_DIRS = ["/dev/input/by-id", "/dev/input/by-path"];
 
 // gstlibuvch264src's control socket. Only exists while belacoder is running
@@ -18,7 +33,7 @@ const MOUSE_SCAN_DIRS = ["/dev/input/by-id", "/dev/input/by-path"];
 // of the stream) - so this is preferred while streaming, with the v4l2
 // path below kept as a fallback for when the camera is idle and the
 // kernel's uvcvideo driver owns it instead.
-const PTZ_SOCKET_PATH = "/tmp/belabox_ptz.sock";
+const PTZ_SOCKET_PATH = process.env.PTZ_SOCKET_PATH || "/tmp/belabox_ptz.sock";
 const PTZ_SOCKET_TIMEOUT_MS = 1000;
 
 // Linux input_event struct (24 bytes on 64-bit):
@@ -40,6 +55,8 @@ let lastClickTime = { middle: 0, right: 0 };
 let dirWatchers = [];
 const activeChildren = new Set();
 let gimbalBusy = false;
+let lastSentWasRecenter = false;
+let clickSeq = 0; // a newer click cancels resends for the older one
 
 // --- CAMERA DETECTION (v4l2 fallback path, used when idle / not streaming) ---
 //
@@ -138,7 +155,7 @@ async function readPanTiltViaV4l2() {
   const tiltMatch = tiltOut.match(/tilt_absolute:\s*(-?\d+)/);
   if (!tiltMatch) throw new Error("could not parse tilt_absolute");
 
-  return { pan: parseInt(panMatch[1], 10), tilt: parseInt(tiltMatch[1], 10) };
+  return { pan: parseInt(panMatch[1], 10), tilt: parseInt(tiltMatch[1], 10), source: "v4l2" };
 }
 
 async function setPanTiltViaV4l2(pan, tilt) {
@@ -175,7 +192,7 @@ async function readPanTiltViaSocket() {
   const reply = await socketRequest("GET");
   const match = reply.match(/(-?\d+)\s+(-?\d+)/);
   if (!match) throw new Error(`could not parse PTZ socket GET response: ${reply}`);
-  return { pan: parseInt(match[1], 10), tilt: parseInt(match[2], 10) };
+  return { pan: parseInt(match[1], 10), tilt: parseInt(match[2], 10), source: "socket" };
 }
 
 async function setPanTiltViaSocket(pan, tilt) {
@@ -199,12 +216,14 @@ async function readPanTilt() {
 async function setPanTilt(pan, tilt) {
   try {
     await setPanTiltViaSocket(pan, tilt);
+    return "socket";
   } catch (socketErr) {
     if (!cameraDevice) cameraDevice = detectCamera();
     if (!cameraDevice) {
       throw new Error(`camera unavailable (PTZ socket: ${socketErr.message})`);
     }
     await setPanTiltViaV4l2(pan, tilt);
+    return `v4l2 (socket: ${socketErr.message})`;
   }
 }
 
@@ -216,37 +235,76 @@ function closestPreset(pan) {
 
 // --- CLICK HANDLERS ---
 
-async function onMiddleClick() {
-  const now = Date.now();
-  if (now - lastClickTime.middle < CLICK_DEBOUNCE_MS) return;
-  if (gimbalBusy) return;
-  lastClickTime.middle = now;
-  gimbalBusy = true;
-  try {
-    const { pan, tilt } = await readPanTilt();
-    const current = closestPreset(pan);
-    const target = current === PAN_FORWARD ? PAN_BACKWARD : PAN_FORWARD;
-    await setPanTilt(target, tilt);
-  } catch (err) {
-    console.error(`Left click failed: ${err.message}`);
+async function resendUntilMoving(seq, press, tilt, reread) {
+  const near = (a, b, tolerance) => Math.abs(a - b) <= tolerance;
+  let previous = press.read;
+  for (let resends = 0; resends < MAX_RESENDS; ) {
+    await new Promise((resolve) => setTimeout(resolve, RESEND_INTERVAL_MS));
+    if (seq !== clickSeq) return;
+    const now = await reread();
+    if (seq !== clickSeq) return;
+    // A flip only cares about pan; its tilt is just "wherever it already was".
+    const tiltOk = press.button === "flip" || near(now.tilt, tilt, AT_TARGET);
+    if (near(now.pan, press.target, AT_TARGET) && tiltOk) return;
+    const still = near(now.pan, previous.pan, STILL) && near(now.tilt, previous.tilt, STILL);
+    previous = now;
+    if (!still) continue;
+    resends++;
+    ptzLog.log("resend", { button: press.button, n: resends, afterMs: Date.now() - press.at, pan: now.pan, target: press.target });
+    await setPanTilt(press.target, tilt);
   }
-  gimbalBusy = false;
 }
 
-async function onRightClick() {
+// Shared by both buttons. `aim` turns the current position into [pan, tilt] to send.
+async function handleClick(button, clickKey, aim) {
   const now = Date.now();
-  if (now - lastClickTime.right < CLICK_DEBOUNCE_MS) return;
-  if (gimbalBusy) return;
-  lastClickTime.right = now;
+  if (now - lastClickTime[clickKey] < CLICK_DEBOUNCE_MS) return ptzLog.ignored(button, "debounce");
+  if (gimbalBusy) return ptzLog.ignored(button, "busy");
+  lastClickTime[clickKey] = now;
   gimbalBusy = true;
+  const seq = ++clickSeq;
+  const press = { button, at: now };
+  let targetTilt;
   try {
-    const { pan } = await readPanTilt();
-    const target = closestPreset(pan);
-    await setPanTilt(target, TILT_CENTER);
+    press.read = await readPanTilt();
+    const [pan, tilt] = aim(press.read);
+    press.target = pan;
+    targetTilt = tilt;
+    const sends = button === "flip" && lastSentWasRecenter ? SENDS_AFTER_RECENTER : 1;
+    for (let i = 0; i < sends; i++) {
+      if (i > 0) await new Promise((resolve) => setTimeout(resolve, SEND_GAP_MS));
+      press.setSource = await setPanTilt(pan, tilt);
+    }
+    press.sends = sends;
+    lastSentWasRecenter = button === "recenter";
   } catch (err) {
-    console.error(`Right click failed: ${err.message}`);
+    press.error = err.message;
+    console.error(`${button} failed: ${err.message}`);
   }
   gimbalBusy = false;
+
+  // Not awaited: watching what the camera does next must not block new clicks.
+  const reread = () =>
+    press.read.source === "socket" ? readPanTiltViaSocket() : readPanTiltViaV4l2();
+  ptzLog
+    .pressed(press, closestPreset, reread)
+    .catch((err) => console.error(`PTZ logging failed: ${err.message}`));
+  if (!press.error) {
+    resendUntilMoving(seq, press, targetTilt, reread).catch((err) =>
+      ptzLog.log("resend-error", { button, error: err.message }),
+    );
+  }
+}
+
+function onMiddleClick() {
+  return handleClick("flip", "middle", ({ pan, tilt }) => [
+    closestPreset(pan) === PAN_FORWARD ? PAN_BACKWARD : PAN_FORWARD,
+    tilt,
+  ]);
+}
+
+function onRightClick() {
+  return handleClick("recenter", "right", ({ pan }) => [closestPreset(pan), TILT_CENTER]);
 }
 
 // --- RAW EVDEV READER ---
@@ -399,3 +457,6 @@ console.log("Right click : re-center current mode");
 
 connectMouse();
 watchForMouse();
+ptzLog
+  .startPolling(readPanTiltViaSocket, () => gimbalBusy)
+  .catch((err) => console.error(`PTZ polling stopped: ${err.message}`));
